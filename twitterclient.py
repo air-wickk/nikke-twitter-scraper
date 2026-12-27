@@ -3,7 +3,9 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
 
 import requests
@@ -18,6 +20,8 @@ class TwitterClient:
     def __init__(self):
         # Session for public X profile pages. No Twitter login required.
         self.http = requests.Session()
+        self._syndication_cache = {}
+        self._syndication_retry_at = {}
 
         self.http.headers.update(
             {
@@ -222,6 +226,26 @@ class TwitterClient:
                 payloads.append((tweet_id, tweet))
 
         return payloads
+
+    @staticmethod
+    def _syndication_retry_delay(response):
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(60, int(float(retry_after)))
+            except (OverflowError, ValueError):
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    delay = int(
+                        (retry_at - datetime.now(timezone.utc)).total_seconds()
+                    )
+                    return max(60, delay)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        return 300
 
     @classmethod
     def _collect_tweet_payloads(
@@ -462,30 +486,60 @@ class TwitterClient:
         )
 
         if not payloads:
-            syndication_url = (
-                "https://syndication.twitter.com/"
-                f"srv/timeline-profile/screen-name/{username}"
-            )
-            try:
-                response = self.http.get(
-                    syndication_url,
-                    params={"dnt": "true", "lang": "en"},
-                    headers={"Referer": "https://platform.twitter.com/"},
-                    timeout=20,
-                )
-                response.raise_for_status()
-            except requests.RequestException as e:
-                logger.warning(
-                    "Could not fetch X syndication timeline @%s: %s",
-                    username,
-                    e,
-                )
+            retry_at = self._syndication_retry_at.get(username, 0)
+            cached_payloads = self._syndication_cache.get(username, [])
+            if time.monotonic() < retry_at:
+                payloads = cached_payloads
+                timeline_source = "cached syndication"
             else:
-                payloads = self._parse_syndication_timeline(
-                    response.text,
+                syndication_url = (
+                    "https://syndication.twitter.com/"
+                    f"srv/timeline-profile/screen-name/{username}"
                 )
-                if payloads:
-                    timeline_source = "syndication"
+                try:
+                    response = self.http.get(
+                        syndication_url,
+                        params={"dnt": "true", "lang": "en"},
+                        headers={"Referer": "https://platform.twitter.com/"},
+                        timeout=20,
+                    )
+                    response.raise_for_status()
+                except requests.RequestException as e:
+                    error_response = getattr(e, "response", None)
+                    if (
+                        error_response is not None
+                        and error_response.status_code == 429
+                    ):
+                        delay = self._syndication_retry_delay(error_response)
+                        self._syndication_retry_at[username] = (
+                            time.monotonic() + delay
+                        )
+                        logger.warning(
+                            "X syndication timeline @%s is rate limited; "
+                            "retrying in %s seconds",
+                            username,
+                            delay,
+                        )
+                    else:
+                        logger.warning(
+                            "Could not fetch X syndication timeline @%s: %s",
+                            username,
+                            e,
+                        )
+                    payloads = cached_payloads
+                    if payloads:
+                        timeline_source = "cached syndication"
+                else:
+                    payloads = self._parse_syndication_timeline(
+                        response.text,
+                    )
+                    if payloads:
+                        self._syndication_cache[username] = payloads
+                        self._syndication_retry_at.pop(username, None)
+                        timeline_source = "syndication"
+                    elif cached_payloads:
+                        payloads = cached_payloads
+                        timeline_source = "cached syndication"
 
         if payloads:
             logger.info(

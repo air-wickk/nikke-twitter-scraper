@@ -64,8 +64,13 @@ class SyndicationTimelineTests(unittest.TestCase):
 
         client.http.get.assert_called_once()
         self.assertIn(
-            "/srv/timeline-profile/screen-name/NIKKE_en",
+            "https://syndication.twitter.com/srv/timeline-profile/"
+            "screen-name/NIKKE_en?lang=en",
             client.http.get.call_args.args[0],
+        )
+        self.assertEqual(
+            client.http.get.call_args.kwargs,
+            {"timeout": 20},
         )
         self.assertEqual(tweets[0].id, "2128415012146553025")
         self.assertEqual(tweets[0].text, "Timeline text")
@@ -85,6 +90,22 @@ class SyndicationTimelineTests(unittest.TestCase):
 
         client.http.get.assert_not_called()
         self.assertEqual(tweets[0].text, "Cached tweet")
+
+    def test_retry_delay_backs_off_for_repeated_rate_limits(self):
+        response = Mock(headers={})
+
+        self.assertEqual(
+            TwitterClient._syndication_retry_delay(response, 1),
+            300,
+        )
+        self.assertEqual(
+            TwitterClient._syndication_retry_delay(response, 2),
+            600,
+        )
+        self.assertEqual(
+            TwitterClient._syndication_retry_delay(response, 10),
+            3600,
+        )
 
 
 if __name__ == "__main__":

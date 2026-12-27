@@ -10,6 +10,10 @@ from types import SimpleNamespace
 import requests
 from dotenv import load_dotenv
 
+import tweety_compat
+
+tweety_compat.patch_tweety_home_page_fallback()
+
 load_dotenv()
 
 logger = logging.getLogger(__name__)
@@ -21,6 +25,7 @@ class TwitterClient:
         self.http = requests.Session()
         self._syndication_cache = {}
         self._syndication_retry_at = {}
+        self._syndication_failures = {}
 
         self.http.headers.update(
             {
@@ -56,7 +61,7 @@ class TwitterClient:
             r'(?=[^>]*\btype=["\']application/json["\'])'
             r'[^>]*>(.*?)</script>',
             html,
-            re.DOTALL,
+            re.DOTALL | re.IGNORECASE,
         )
 
         if not match:
@@ -109,7 +114,7 @@ class TwitterClient:
             tweet_id = str(tweet.get("id_str") or "")
             if not re.fullmatch(r'\d{18,20}', tweet_id):
                 entry_id = str(entry.get("entry_id") or "")
-                match = re.search(r'tweet-(\d{18,20})$', entry_id)
+                match = re.fullmatch(r'tweet-(\d{18,20})', entry_id)
                 tweet_id = match.group(1) if match else ""
 
             if not re.fullmatch(r'\d{18,20}', tweet_id):
@@ -130,7 +135,7 @@ class TwitterClient:
         return payloads
 
     @staticmethod
-    def _syndication_retry_delay(response):
+    def _syndication_retry_delay(response, failure_count=1):
         retry_after = response.headers.get("Retry-After")
         if retry_after:
             try:
@@ -147,7 +152,8 @@ class TwitterClient:
                 except (TypeError, ValueError, OverflowError):
                     pass
 
-        return 300
+        exponent = min(max(failure_count - 1, 0), 4)
+        return min(300 * (2 ** exponent), 3600)
 
     @classmethod
     def _find_first_string(cls, node, wanted_keys, depth=0):
@@ -293,8 +299,8 @@ class TwitterClient:
             return []
 
         syndication_url = (
-            "https://syndication.twitter.com/"
-            f"srv/timeline-profile/screen-name/{username}"
+            "https://syndication.twitter.com/srv/timeline-profile/"
+            f"screen-name/{username}?lang=en"
         )
         retry_at = self._syndication_retry_at.get(username, 0)
         cached_payloads = self._syndication_cache.get(username, [])
@@ -306,8 +312,6 @@ class TwitterClient:
             try:
                 response = self.http.get(
                     syndication_url,
-                    params={"lang": "en"},
-                    headers={"Referer": "https://platform.twitter.com/"},
                     timeout=20,
                 )
                 response.raise_for_status()
@@ -317,7 +321,14 @@ class TwitterClient:
                     error_response is not None
                     and error_response.status_code == 429
                 ):
-                    delay = self._syndication_retry_delay(error_response)
+                    failure_count = (
+                        self._syndication_failures.get(username, 0) + 1
+                    )
+                    self._syndication_failures[username] = failure_count
+                    delay = self._syndication_retry_delay(
+                        error_response,
+                        failure_count,
+                    )
                     self._syndication_retry_at[username] = (
                         time.monotonic() + delay
                     )
@@ -340,6 +351,7 @@ class TwitterClient:
                 if payloads:
                     self._syndication_cache[username] = payloads
                     self._syndication_retry_at.pop(username, None)
+                    self._syndication_failures.pop(username, None)
                     timeline_source = "syndication"
                 else:
                     payloads = cached_payloads
@@ -361,11 +373,8 @@ class TwitterClient:
             if len(results) >= limit:
                 break
 
-            text = self._find_first_string(
-                payload,
-                ("full_text", "text"),
-            )
-            if text is None:
+            text = payload.get("full_text") or payload.get("text") or ""
+            if not isinstance(text, str):
                 text = ""
 
             timestamp_ms = self._find_tweet_created_at(payload)

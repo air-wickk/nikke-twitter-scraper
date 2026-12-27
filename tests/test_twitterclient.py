@@ -1,5 +1,4 @@
 import json
-import time
 import unittest
 from unittest.mock import Mock
 
@@ -17,7 +16,7 @@ def syndication_page(entry):
         },
     }
     return (
-        '<script id="__NEXT_DATA__" type="application/json">'
+        '<script id="__NEXT_DATA__">'
         f"{json.dumps(data)}"
         "</script>"
     )
@@ -76,37 +75,6 @@ class SyndicationTimelineTests(unittest.TestCase):
         self.assertEqual(tweets[0].text, "Timeline text")
         self.assertEqual(tweets[0].author.username, "NIKKE_en")
         self.assertIsNotNone(tweets[0].created_on)
-
-    def test_rate_limit_cooldown_uses_cache_without_requesting(self):
-        client = TwitterClient()
-        payload = {"full_text": "Cached tweet"}
-        client._syndication_cache["NIKKE_en"] = [
-            ("2128415012146553025", payload),
-        ]
-        client._syndication_retry_at["NIKKE_en"] = time.monotonic() + 60
-        client.http.get = Mock()
-
-        tweets = client._fetch_profile_tweets_sync("NIKKE_en", limit=1)
-
-        client.http.get.assert_not_called()
-        self.assertEqual(tweets[0].text, "Cached tweet")
-
-    def test_retry_delay_backs_off_for_repeated_rate_limits(self):
-        response = Mock(headers={})
-
-        self.assertEqual(
-            TwitterClient._syndication_retry_delay(response, 1),
-            300,
-        )
-        self.assertEqual(
-            TwitterClient._syndication_retry_delay(response, 2),
-            600,
-        )
-        self.assertEqual(
-            TwitterClient._syndication_retry_delay(response, 10),
-            3600,
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

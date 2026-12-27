@@ -1,18 +1,16 @@
 ﻿import asyncio
 import json
 import logging
+import os
 import re
-import time
 from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
 
 import requests
 from dotenv import load_dotenv
 
 import tweety_compat
-
-tweety_compat.patch_tweety_home_page_fallback()
+from tweety import TwitterAsync
 
 load_dotenv()
 
@@ -21,11 +19,15 @@ logger = logging.getLogger(__name__)
 
 class TwitterClient:
     def __init__(self):
-        # Session for public X syndication pages. No login is required.
+        self.username = os.getenv("LOGIN_USERNAME")
+        self.email = os.getenv("LOGIN_EMAIL")
+        self.password = os.getenv("LOGIN_PASSWORD")
+        self.session_dir = "session"
+        self.client = TwitterAsync(self.session_dir)
+        self.logged_in = False
+
+        # Keep a separate session for public profile timeline requests.
         self.http = requests.Session()
-        self._syndication_cache = {}
-        self._syndication_retry_at = {}
-        self._syndication_failures = {}
 
         self.http.headers.update(
             {
@@ -45,6 +47,78 @@ class TwitterClient:
             }
         )
 
+    async def login(self):
+        if self.logged_in:
+            return
+
+        try:
+            await self.client.connect()
+            self.logged_in = True
+            logger.info("Connected to Tweety using the existing session")
+        except Exception as e:
+            logger.warning("Existing Tweety session failed: %s", e)
+
+            if not self.username or not self.password:
+                logger.warning(
+                    "LOGIN_USERNAME or LOGIN_PASSWORD is not configured"
+                )
+                self.logged_in = False
+                return
+
+            try:
+                await self.client.sign_in(self.username, self.password)
+                self.logged_in = True
+                logger.info("Signed in to Tweety")
+            except Exception as sign_in_error:
+                logger.error("Tweety sign-in failed: %s", sign_in_error)
+                self.logged_in = False
+
+    async def search_tweet(self, query, limit=1):
+        await self.login()
+        if not self.logged_in:
+            return []
+
+        try:
+            return await self.client.asyncsearch_tweet(
+                query,
+                product="Latest",
+                count=limit,
+            )
+        except Exception as e:
+            logger.error("Error searching tweets: %s", e)
+            return []
+
+    async def like_tweet(self, tweet):
+        await self.login()
+        if not self.logged_in:
+            return
+
+        try:
+            await self.client.favorite_tweet(tweet.id)
+        except Exception as e:
+            logger.error("Error liking tweet: %s", e)
+
+    async def bookmark_tweet(self, tweet):
+        await self.login()
+        if not self.logged_in:
+            return
+
+        try:
+            await self.client.bookmark_tweet(tweet.id)
+        except Exception as e:
+            logger.error("Error bookmarking tweet: %s", e)
+
+    async def get_notifications(self):
+        await self.login()
+        if not self.logged_in:
+            return []
+
+        try:
+            return await self.client.get_notifications("Mentions")
+        except Exception as e:
+            logger.error("Error fetching notifications: %s", e)
+            return []
+
     # ================================================================
     # X syndication timeline parsing
     # ================================================================
@@ -58,7 +132,6 @@ class TwitterClient:
         """Decode tweets embedded in X's public syndication page."""
         match = re.search(
             r'<script\b(?=[^>]*\bid=["\']__NEXT_DATA__["\'])'
-            r'(?=[^>]*\btype=["\']application/json["\'])'
             r'[^>]*>(.*?)</script>',
             html,
             re.DOTALL | re.IGNORECASE,
@@ -133,73 +206,6 @@ class TwitterClient:
                 payloads.append((tweet_id, tweet))
 
         return payloads
-
-    @staticmethod
-    def _syndication_retry_delay(response, failure_count=1):
-        retry_after = response.headers.get("Retry-After")
-        if retry_after:
-            try:
-                return max(60, int(float(retry_after)))
-            except (OverflowError, ValueError):
-                try:
-                    retry_at = parsedate_to_datetime(retry_after)
-                    if retry_at.tzinfo is None:
-                        retry_at = retry_at.replace(tzinfo=timezone.utc)
-                    delay = int(
-                        (retry_at - datetime.now(timezone.utc)).total_seconds()
-                    )
-                    return max(60, delay)
-                except (TypeError, ValueError, OverflowError):
-                    pass
-
-        exponent = min(max(failure_count - 1, 0), 4)
-        return min(300 * (2 ** exponent), 3600)
-
-    @classmethod
-    def _find_first_string(cls, node, wanted_keys, depth=0):
-        if depth > 64:
-            return None
-
-        if isinstance(node, dict):
-            for key, value in node.items():
-                lowered = key.lower()
-                if any(
-                    hint in lowered
-                    for hint in ("quoted", "quotet", "ancestor")
-                ):
-                    continue
-
-                if key in wanted_keys:
-                    if isinstance(value, str):
-                        return value
-                    if isinstance(value, (dict, list)):
-                        nested = cls._find_first_string(
-                            value,
-                            wanted_keys,
-                            depth + 1,
-                        )
-                        if nested is not None:
-                            return nested
-                elif isinstance(value, (dict, list)):
-                    nested = cls._find_first_string(
-                        value,
-                        wanted_keys,
-                        depth + 1,
-                    )
-                    if nested is not None:
-                        return nested
-
-        elif isinstance(node, list):
-            for item in node:
-                found = cls._find_first_string(
-                    item,
-                    wanted_keys,
-                    depth + 1,
-                )
-                if found is not None:
-                    return found
-
-        return None
 
     @classmethod
     def _find_tweet_is_reply(cls, node, depth=0):
@@ -302,73 +308,35 @@ class TwitterClient:
             "https://syndication.twitter.com/srv/timeline-profile/"
             f"screen-name/{username}?lang=en"
         )
-        retry_at = self._syndication_retry_at.get(username, 0)
-        cached_payloads = self._syndication_cache.get(username, [])
-
-        if time.monotonic() < retry_at:
-            payloads = cached_payloads
-            timeline_source = "cached syndication"
-        else:
-            try:
-                response = self.http.get(
-                    syndication_url,
-                    timeout=20,
-                )
-                response.raise_for_status()
-            except requests.RequestException as e:
-                error_response = getattr(e, "response", None)
-                if (
-                    error_response is not None
-                    and error_response.status_code == 429
-                ):
-                    failure_count = (
-                        self._syndication_failures.get(username, 0) + 1
-                    )
-                    self._syndication_failures[username] = failure_count
-                    delay = self._syndication_retry_delay(
-                        error_response,
-                        failure_count,
-                    )
-                    self._syndication_retry_at[username] = (
-                        time.monotonic() + delay
-                    )
-                    logger.warning(
-                        "X syndication timeline @%s is rate limited; "
-                        "retrying in %s seconds",
-                        username,
-                        delay,
-                    )
-                else:
-                    logger.warning(
-                        "Could not fetch X syndication timeline @%s: %s",
-                        username,
-                        e,
-                    )
-                payloads = cached_payloads
-                timeline_source = "cached syndication"
-            else:
-                payloads = self._parse_syndication_timeline(response.text)
-                if payloads:
-                    self._syndication_cache[username] = payloads
-                    self._syndication_retry_at.pop(username, None)
-                    self._syndication_failures.pop(username, None)
-                    timeline_source = "syndication"
-                else:
-                    payloads = cached_payloads
-                    timeline_source = "cached syndication"
-
-        if not payloads:
+        try:
+            response = self.http.get(
+                syndication_url,
+                timeout=20,
+            )
+            response.raise_for_status()
+        except requests.RequestException as e:
+            logger.error(
+                "Could not fetch X timeline @%s: %s",
+                username,
+                e,
+            )
             return []
 
-        results = []
-
+        html = response.text
         logger.info(
-            "X %s timeline @%s decoded (%s tweets)",
-            timeline_source,
+            "Fetched X timeline @%s (%s bytes)",
+            username,
+            len(html),
+        )
+
+        payloads = self._parse_syndication_timeline(html)
+        logger.info(
+            "X profile @%s has %s timeline entries",
             username,
             len(payloads),
         )
 
+        results = []
         for tweet_id, payload in payloads:
             if len(results) >= limit:
                 break
@@ -398,10 +366,9 @@ class TwitterClient:
             )
             results.append(tweet)
             logger.info(
-                "X TWEET: %s | %s | reply=%s | %s",
+                "X TWEET: %s | %s | %s",
                 tweet_id,
                 created_on,
-                is_reply,
                 text[:120].replace("\n", " "),
             )
 

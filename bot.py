@@ -1,4 +1,5 @@
 import os
+import asyncio
 import json
 import random
 from discord.ext import commands, tasks
@@ -118,6 +119,9 @@ async def on_ready():
     change_status.start()
     #human_like_activity.start() 
 
+async def random_sleep(min_seconds=30, max_seconds=90):
+    await asyncio.sleep(random.randint(min_seconds, max_seconds))
+
 def is_reply(tweet):
     """
     True if the tweet is a reply to anyone, including the author replying
@@ -126,10 +130,11 @@ def is_reply(tweet):
     """
     return bool(getattr(tweet, "is_reply", False))
 
-@tasks.loop(minutes=5)
+@tasks.loop(seconds=1)
 async def check_tweets():
     global last_tweet_url, sent_tweet_ids, tweet_message_map
     channel = bot.get_channel(DISCORD_CHANNEL_ID)
+    await random_sleep()
     try:
         tweets = await twitter.get_user_tweets(TRACKED_USER_ID, limit=3)
         # logging.info(f"Fetched {len(tweets)} tweets: {[getattr(t, 'id', None) for t in tweets]}")

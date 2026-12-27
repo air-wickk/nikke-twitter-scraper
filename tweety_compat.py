@@ -86,3 +86,6 @@ def patch_tweety_home_page_fallback():
 
     get_home_html_with_fallback._idv_home_page_patch = True
     Request.get_home_html = get_home_html_with_fallback
+
+
+patch_tweety_home_page_fallback()

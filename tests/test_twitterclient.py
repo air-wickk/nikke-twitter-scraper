@@ -2,6 +2,8 @@ import json
 import unittest
 from unittest.mock import Mock
 
+from requests import HTTPError
+
 from twitterclient import TwitterClient
 
 
@@ -75,6 +77,41 @@ class SyndicationTimelineTests(unittest.TestCase):
         self.assertEqual(tweets[0].text, "Timeline text")
         self.assertEqual(tweets[0].author.username, "NIKKE_en")
         self.assertIsNotNone(tweets[0].created_on)
+
+    def test_rate_limit_uses_retry_after_and_skips_requests_during_cooldown(self):
+        client = TwitterClient()
+        response = Mock(status_code=429, headers={})
+        response.raise_for_status.side_effect = HTTPError(response=response)
+        client.http.get = Mock(return_value=response)
+
+        tweets = client._fetch_profile_tweets_sync("NIKKE_en", limit=1)
+
+        self.assertEqual(tweets, [])
+        client.http.get.assert_called_once()
+        self.assertEqual(client._syndication_failures["NIKKE_en"], 1)
+
+        tweets = client._fetch_profile_tweets_sync("NIKKE_en", limit=1)
+
+        self.assertEqual(tweets, [])
+        client.http.get.assert_called_once()
+
+    def test_retry_delay_honors_header_and_backs_off_without_one(self):
+        response_with_header = Mock(headers={"Retry-After": "120"})
+        response_without_header = Mock(headers={})
+
+        self.assertEqual(
+            TwitterClient._syndication_retry_delay(response_with_header, 1),
+            120,
+        )
+        self.assertEqual(
+            TwitterClient._syndication_retry_delay(response_without_header, 1),
+            900,
+        )
+        self.assertEqual(
+            TwitterClient._syndication_retry_delay(response_without_header, 2),
+            1800,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

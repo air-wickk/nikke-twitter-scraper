@@ -3,7 +3,9 @@ import json
 import logging
 import os
 import re
+import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
 
 import requests
@@ -28,6 +30,8 @@ class TwitterClient:
 
         # Keep a separate session for public profile timeline requests.
         self.http = requests.Session()
+        self._syndication_retry_at = {}
+        self._syndication_failures = {}
 
         self.http.headers.update(
             {
@@ -207,6 +211,27 @@ class TwitterClient:
 
         return payloads
 
+    @staticmethod
+    def _syndication_retry_delay(response, failure_count):
+        retry_after = response.headers.get("Retry-After")
+        if retry_after:
+            try:
+                return max(1, int(float(retry_after)))
+            except (OverflowError, ValueError):
+                try:
+                    retry_at = parsedate_to_datetime(retry_after)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    delay = int(
+                        (retry_at - datetime.now(timezone.utc)).total_seconds()
+                    )
+                    return max(1, delay)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        exponent = min(max(failure_count - 1, 0), 5)
+        return min(900 * (2 ** exponent), 21600)
+
     @classmethod
     def _find_tweet_is_reply(cls, node, depth=0):
         """
@@ -308,6 +333,10 @@ class TwitterClient:
             "https://syndication.twitter.com/srv/timeline-profile/"
             f"screen-name/{username}?lang=en"
         )
+        retry_at = self._syndication_retry_at.get(username, 0)
+        if time.monotonic() < retry_at:
+            return []
+
         try:
             response = self.http.get(
                 syndication_url,
@@ -315,6 +344,28 @@ class TwitterClient:
             )
             response.raise_for_status()
         except requests.RequestException as e:
+            error_response = getattr(e, "response", None)
+            if (
+                error_response is not None
+                and error_response.status_code == 429
+            ):
+                failure_count = self._syndication_failures.get(username, 0) + 1
+                self._syndication_failures[username] = failure_count
+                delay = self._syndication_retry_delay(
+                    error_response,
+                    failure_count,
+                )
+                self._syndication_retry_at[username] = (
+                    time.monotonic() + delay
+                )
+                logger.warning(
+                    "X syndication timeline @%s is rate limited; "
+                    "retrying in %s seconds",
+                    username,
+                    delay,
+                )
+                return []
+
             logger.error(
                 "Could not fetch X timeline @%s: %s",
                 username,
@@ -322,6 +373,8 @@ class TwitterClient:
             )
             return []
 
+        self._syndication_retry_at.pop(username, None)
+        self._syndication_failures.pop(username, None)
         html = response.text
         logger.info(
             "Fetched X timeline @%s (%s bytes)",

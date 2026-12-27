@@ -1,0 +1,8 @@
+discord.py
+python-dotenv
+requests
+Flask
+beautifulsoup4
+aiohttp
+Pillow
+tweety-ns==2.4.1

@@ -163,6 +163,66 @@ class TwitterClient:
 
         return []
 
+    @staticmethod
+    def _parse_syndication_timeline(html):
+        """Decode tweets embedded in X's public syndication page."""
+        match = re.search(
+            r'<script\b(?=[^>]*\bid=["\']__NEXT_DATA__["\'])'
+            r'(?=[^>]*\btype=["\']application/json["\'])'
+            r'[^>]*>(.*?)</script>',
+            html,
+            re.DOTALL,
+        )
+
+        if not match:
+            logger.warning("X syndication response has no timeline JSON")
+            return []
+
+        try:
+            data = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            logger.warning("Could not decode X syndication timeline JSON")
+            return []
+
+        if not isinstance(data, dict):
+            logger.warning("X syndication timeline JSON has an invalid shape")
+            return []
+
+        props = data.get("props", {})
+        page_props = props.get("pageProps", {}) if isinstance(props, dict) else {}
+        timeline = page_props.get("timeline", {}) if isinstance(page_props, dict) else {}
+        if not isinstance(timeline, dict):
+            logger.warning("X syndication JSON has no timeline data")
+            return []
+
+        entries = timeline.get("entries", [])
+        if not isinstance(entries, list):
+            logger.warning("X syndication timeline entries have an invalid shape")
+            return []
+
+        payloads = []
+        seen_ids = set()
+
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("type") != "tweet":
+                continue
+
+            content = entry.get("content", {})
+            tweet = content.get("tweet") if isinstance(content, dict) else None
+
+            if not isinstance(tweet, dict):
+                continue
+
+            tweet_id = str(tweet.get("id_str") or "")
+            if not re.fullmatch(r'\d{18,20}', tweet_id):
+                continue
+
+            if tweet_id not in seen_ids:
+                seen_ids.add(tweet_id)
+                payloads.append((tweet_id, tweet))
+
+        return payloads
+
     @classmethod
     def _collect_tweet_payloads(
         cls,
@@ -320,6 +380,17 @@ class TwitterClient:
             if timestamp_ms is not None:
                 return timestamp_ms
 
+            created_at = node.get("created_at")
+            if isinstance(created_at, str):
+                try:
+                    created_on = datetime.strptime(
+                        created_at,
+                        "%a %b %d %H:%M:%S %z %Y",
+                    )
+                    return int(created_on.timestamp() * 1000)
+                except ValueError:
+                    pass
+
             for key, value in node.items():
                 lowered = key.lower()
                 if any(
@@ -351,6 +422,7 @@ class TwitterClient:
             return []
 
         url = f"https://x.com/{username}"
+        html = ""
 
         try:
             response = self.http.get(
@@ -360,20 +432,18 @@ class TwitterClient:
             response.raise_for_status()
 
         except requests.RequestException as e:
-            logger.error(
-                "Could not fetch X profile @%s: %s",
+            logger.warning(
+                "Could not fetch X profile page @%s: %s",
                 username,
                 e,
             )
-            return []
-
-        html = response.text
-
-        logger.info(
-            "Fetched X profile @%s (%s bytes)",
-            username,
-            len(html),
-        )
+        else:
+            html = response.text
+            logger.info(
+                "Fetched X profile @%s (%s bytes)",
+                username,
+                len(html),
+            )
 
         # ------------------------------------------------------------
         # Preferred path: decode the embedded timeline JSON and collect
@@ -383,12 +453,44 @@ class TwitterClient:
         # ------------------------------------------------------------
 
         results = []
+        timeline_source = "profile page"
 
-        payloads = self._parse_embedded_timeline(html)
+        payloads = (
+            self._parse_embedded_timeline(html)
+            if html
+            else []
+        )
+
+        if not payloads:
+            syndication_url = (
+                "https://syndication.twitter.com/"
+                f"srv/timeline-profile/screen-name/{username}"
+            )
+            try:
+                response = self.http.get(
+                    syndication_url,
+                    params={"dnt": "true", "lang": "en"},
+                    headers={"Referer": "https://platform.twitter.com/"},
+                    timeout=20,
+                )
+                response.raise_for_status()
+            except requests.RequestException as e:
+                logger.warning(
+                    "Could not fetch X syndication timeline @%s: %s",
+                    username,
+                    e,
+                )
+            else:
+                payloads = self._parse_syndication_timeline(
+                    response.text,
+                )
+                if payloads:
+                    timeline_source = "syndication"
 
         if payloads:
             logger.info(
-                "X profile @%s timeline JSON decoded (%s tweets)",
+                "X %s timeline @%s decoded (%s tweets)",
+                timeline_source,
                 username,
                 len(payloads),
             )
@@ -460,6 +562,9 @@ class TwitterClient:
         # pages served as plain JS/JSON.
         # ------------------------------------------------------------
 
+        if not html:
+            return []
+
         if 'entry_id:"' not in html and '\\"entry_id\\":\\"' in html:
             html = html.replace('\\"', '"')
 
@@ -480,7 +585,7 @@ class TwitterClient:
                 timeline_ids.append(tweet_id)
 
         logger.info(
-            "X profile @%s has %s timeline entries",
+            "X profile HTML @%s has %s timeline entries",
             username,
             len(timeline_ids),
         )

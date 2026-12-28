@@ -112,6 +112,88 @@ class SyndicationTimelineTests(unittest.TestCase):
             1800,
         )
 
+    def test_retry_delay_prefers_rate_limit_reset_over_default_backoff(self):
+        response = Mock(
+            headers={
+                "Date": "Mon, 28 Dec 2026 22:47:38 GMT",
+                "x-rate-limit-reset": "1798498832",
+            }
+        )
+
+        self.assertEqual(
+            TwitterClient._syndication_retry_delay(response, 1),
+            775,
+        )
+
+    def test_exhausted_quota_skips_requests_and_returns_cache_until_reset(self):
+        entry = {
+            "type": "tweet",
+            "entry_id": "tweet-2128415012146553025",
+            "content": {
+                "tweet": {
+                    "id_str": "2128415012146553025",
+                    "text": "Timeline text",
+                    "created_at": "Thu Dec 03 09:04:17 +0000 2026",
+                },
+            },
+        }
+        response = Mock(
+            text=syndication_page(entry),
+            headers={
+                "Date": "Mon, 28 Dec 2026 22:47:38 GMT",
+                "x-rate-limit-limit": "30",
+                "x-rate-limit-remaining": "0",
+                "x-rate-limit-reset": "1798498832",
+            },
+        )
+        response.raise_for_status = Mock()
+        client = TwitterClient()
+        client.http.get = Mock(return_value=response)
+
+        tweets = client._fetch_profile_tweets_sync("NIKKE_en", limit=1)
+        cached_tweets = client._fetch_profile_tweets_sync(
+            "NIKKE_en",
+            limit=1,
+        )
+
+        client.http.get.assert_called_once()
+        self.assertEqual(tweets[0].id, "2128415012146553025")
+        self.assertEqual(cached_tweets[0].id, "2128415012146553025")
+
+    def test_rate_limit_429_uses_reset_header_and_falls_back_to_cache(self):
+        entry = {
+            "type": "tweet",
+            "entry_id": "tweet-2128415012146553025",
+            "content": {
+                "tweet": {
+                    "id_str": "2128415012146553025",
+                    "text": "Timeline text",
+                    "created_at": "Thu Dec 03 09:04:17 +0000 2026",
+                },
+            },
+        }
+        ok_response = Mock(text=syndication_page(entry), headers={})
+        ok_response.raise_for_status = Mock()
+        limited_response = Mock(
+            status_code=429,
+            headers={
+                "Date": "Mon, 28 Dec 2026 22:47:38 GMT",
+                "x-rate-limit-reset": "1798498832",
+            },
+        )
+        limited_response.raise_for_status.side_effect = HTTPError(
+            response=limited_response
+        )
+        client = TwitterClient()
+        client.http.get = Mock(side_effect=[ok_response, limited_response])
+
+        first = client._fetch_profile_tweets_sync("NIKKE_en", limit=1)
+        second = client._fetch_profile_tweets_sync("NIKKE_en", limit=1)
+
+        self.assertEqual(len(first), 1)
+        self.assertEqual(len(second), 1)
+        self.assertEqual(client._syndication_failures["NIKKE_en"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,7 +2,14 @@ import re
 
 from bs4 import BeautifulSoup
 from tweety.http import MIGRATION_REGEX, Request
-from tweety.transaction import ON_DEMAND_FILE_REGEX
+
+try:
+    from tweety.transaction import find_on_demand_file
+except ImportError:
+    from tweety.transaction import ON_DEMAND_FILE_REGEX
+
+    def find_on_demand_file(text):
+        return ON_DEMAND_FILE_REGEX.search(text)
 
 
 def patch_tweety_home_page_fallback():
@@ -68,7 +75,7 @@ def patch_tweety_home_page_fallback():
                 )
                 home_page = BeautifulSoup(response.content, "html.parser")
 
-            if not ON_DEMAND_FILE_REGEX.search(str(home_page)):
+            if not find_on_demand_file(str(home_page)):
                 response = await self._session.request(
                     method="GET",
                     url="https://x.com/home",

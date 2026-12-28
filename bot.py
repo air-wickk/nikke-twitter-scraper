@@ -51,6 +51,21 @@ DISCORD_CHANNEL_ID = int(os.getenv("DISCORD_CHANNEL_ID"))
 TRACKED_USER_ID = os.getenv("TRACKED_USER_ID")
 GUILD_ID = int(os.getenv("GUILD_ID"))  # Add this to your .env
 
+def env_seconds(name, default):
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+# X's public syndication timeline allows 30 requests per 15-minute
+# window per IP. Keep the default poll rate well below that; it can be
+# tuned with POLL_MIN_SECONDS / POLL_MAX_SECONDS.
+POLL_MIN_SECONDS = env_seconds("POLL_MIN_SECONDS", 60)
+POLL_MAX_SECONDS = max(
+    POLL_MIN_SECONDS,
+    env_seconds("POLL_MAX_SECONDS", 150),
+)
+
 intents = discord.Intents.default()
 intents.messages = True
 intents.message_content = True
@@ -119,7 +134,10 @@ async def on_ready():
     change_status.start()
     #human_like_activity.start() 
 
-async def random_sleep(min_seconds=30, max_seconds=90):
+async def random_sleep(
+    min_seconds=POLL_MIN_SECONDS,
+    max_seconds=POLL_MAX_SECONDS,
+):
     await asyncio.sleep(random.randint(min_seconds, max_seconds))
 
 def is_reply(tweet):

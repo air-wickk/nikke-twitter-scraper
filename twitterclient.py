@@ -32,6 +32,7 @@ class TwitterClient:
         self.http = requests.Session()
         self._syndication_retry_at = {}
         self._syndication_failures = {}
+        self._syndication_cache = {}
 
         self.http.headers.update(
             {
@@ -46,6 +47,9 @@ class TwitterClient:
                     "application/xml;q=0.9,*/*;q=0.8"
                 ),
                 "Accept-Language": "en-US,en;q=0.9",
+                # The syndication endpoint is meant to be requested from
+                # an embed; sending its expected Referer keeps it happy.
+                "Referer": "https://platform.twitter.com/",
                 "Cache-Control": "no-cache",
                 "Pragma": "no-cache",
             }
@@ -212,8 +216,51 @@ class TwitterClient:
         return payloads
 
     @staticmethod
+    def _parse_rate_limit_headers(response):
+        headers = getattr(response, "headers", None) or {}
+
+        def parse_int(name):
+            try:
+                return int(float(headers.get(name)))
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                return None
+
+        return (
+            parse_int("x-rate-limit-limit"),
+            parse_int("x-rate-limit-remaining"),
+            parse_int("x-rate-limit-reset"),
+        )
+
+    @staticmethod
+    def _rate_limit_reset_delay(response):
+        headers = getattr(response, "headers", None) or {}
+        try:
+            reset = float(headers.get("x-rate-limit-reset"))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
+
+        if reset > 1e11:
+            reset /= 1000.0
+
+        # Prefer the server's own clock from the Date header so client
+        # clock skew cannot make the computed wait wildly wrong.
+        now = time.time()
+        try:
+            date_header = headers.get("Date")
+            if date_header:
+                server_time = parsedate_to_datetime(str(date_header))
+                if server_time.tzinfo is None:
+                    server_time = server_time.replace(tzinfo=timezone.utc)
+                now = server_time.timestamp()
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            pass
+
+        return max(1, int(reset - now) + 1)
+
+    @staticmethod
     def _syndication_retry_delay(response, failure_count):
-        retry_after = response.headers.get("Retry-After")
+        headers = getattr(response, "headers", None) or {}
+        retry_after = headers.get("Retry-After")
         if retry_after:
             try:
                 return max(1, int(float(retry_after)))
@@ -228,6 +275,10 @@ class TwitterClient:
                     return max(1, delay)
                 except (TypeError, ValueError, OverflowError):
                     pass
+
+        reset_delay = TwitterClient._rate_limit_reset_delay(response)
+        if reset_delay is not None:
+            return reset_delay
 
         exponent = min(max(failure_count - 1, 0), 5)
         return min(900 * (2 ** exponent), 21600)
@@ -333,61 +384,85 @@ class TwitterClient:
             "https://syndication.twitter.com/srv/timeline-profile/"
             f"screen-name/{username}?lang=en"
         )
+        cached_payloads = self._syndication_cache.get(username, [])
         retry_at = self._syndication_retry_at.get(username, 0)
         if time.monotonic() < retry_at:
-            return []
-
-        try:
-            response = self.http.get(
-                syndication_url,
-                timeout=20,
-            )
-            response.raise_for_status()
-        except requests.RequestException as e:
-            error_response = getattr(e, "response", None)
-            if (
-                error_response is not None
-                and error_response.status_code == 429
-            ):
-                failure_count = self._syndication_failures.get(username, 0) + 1
-                self._syndication_failures[username] = failure_count
-                delay = self._syndication_retry_delay(
-                    error_response,
-                    failure_count,
+            payloads = cached_payloads
+        else:
+            try:
+                response = self.http.get(
+                    syndication_url,
+                    timeout=20,
                 )
-                self._syndication_retry_at[username] = (
-                    time.monotonic() + delay
-                )
-                logger.warning(
-                    "X syndication timeline @%s is rate limited; "
-                    "retrying in %s seconds",
+                response.raise_for_status()
+            except requests.RequestException as e:
+                error_response = getattr(e, "response", None)
+                if (
+                    error_response is not None
+                    and error_response.status_code == 429
+                ):
+                    failure_count = (
+                        self._syndication_failures.get(username, 0) + 1
+                    )
+                    self._syndication_failures[username] = failure_count
+                    delay = self._syndication_retry_delay(
+                        error_response,
+                        failure_count,
+                    )
+                    self._syndication_retry_at[username] = (
+                        time.monotonic() + delay
+                    )
+                    logger.warning(
+                        "X syndication timeline @%s is rate limited; "
+                        "retrying in %s seconds",
+                        username,
+                        delay,
+                    )
+                else:
+                    logger.error(
+                        "Could not fetch X timeline @%s: %s",
+                        username,
+                        e,
+                    )
+                payloads = cached_payloads
+            else:
+                html = response.text
+                logger.info(
+                    "Fetched X timeline @%s (%s bytes)",
                     username,
-                    delay,
+                    len(html),
                 )
-                return []
 
-            logger.error(
-                "Could not fetch X timeline @%s: %s",
-                username,
-                e,
-            )
-            return []
+                payloads = self._parse_syndication_timeline(html)
+                logger.info(
+                    "X profile @%s has %s timeline entries",
+                    username,
+                    len(payloads),
+                )
+                if payloads:
+                    self._syndication_cache[username] = payloads
+                else:
+                    payloads = cached_payloads
 
-        self._syndication_retry_at.pop(username, None)
-        self._syndication_failures.pop(username, None)
-        html = response.text
-        logger.info(
-            "Fetched X timeline @%s (%s bytes)",
-            username,
-            len(html),
-        )
+                self._syndication_failures.pop(username, None)
 
-        payloads = self._parse_syndication_timeline(html)
-        logger.info(
-            "X profile @%s has %s timeline entries",
-            username,
-            len(payloads),
-        )
+                limit_total, remaining, _ = (
+                    self._parse_rate_limit_headers(response)
+                )
+                if remaining is not None and remaining <= 0:
+                    delay = self._rate_limit_reset_delay(response) or 900
+                    self._syndication_retry_at[username] = (
+                        time.monotonic() + delay
+                    )
+                    logger.info(
+                        "X syndication rate limit reached (%s/%s); "
+                        "waiting %s seconds for reset",
+                        remaining,
+                        limit_total,
+                        delay,
+                    )
+                else:
+                    self._syndication_retry_at.pop(username, None)
 
         results = []
         for tweet_id, payload in payloads:

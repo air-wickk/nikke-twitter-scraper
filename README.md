@@ -4,7 +4,7 @@ This project is a Discord bot that tracks a specified NIKKE Twitter account (NIK
 
 ## Features
 
-The bot polls X's public syndication timeline every 30–90 seconds.
+The bot polls X's public syndication timeline every 60–150 seconds by default (configurable with `POLL_MIN_SECONDS` / `POLL_MAX_SECONDS`) and respects X's `x-rate-limit-*` headers and `Retry-After` when throttled.
 
 - Monitors a specified Twitter account (NIKKE_en) for new tweets and posts them to a Discord channel.
 - NIKKE utilities: character details and builds, banner schedules, team building, and role assignment.

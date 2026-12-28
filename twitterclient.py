@@ -464,6 +464,17 @@ class TwitterClient:
                 else:
                     self._syndication_retry_at.pop(username, None)
 
+        # The timeline can list pinned tweets first or otherwise be out of
+        # chronological order, so always process the newest tweets first.
+        def payload_sort_key(item):
+            timestamp_ms = self._find_tweet_created_at(item[1])
+            return (
+                timestamp_ms is not None,
+                timestamp_ms if timestamp_ms is not None else 0,
+            )
+
+        payloads = sorted(payloads, key=payload_sort_key, reverse=True)
+
         results = []
         for tweet_id, payload in payloads:
             if len(results) >= limit:

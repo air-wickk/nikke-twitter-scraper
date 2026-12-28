@@ -8,11 +8,12 @@ from twitterclient import TwitterClient
 
 
 def syndication_page(entry):
+    entries = entry if isinstance(entry, list) else [entry]
     data = {
         "props": {
             "pageProps": {
                 "timeline": {
-                    "entries": [entry],
+                    "entries": entries,
                 },
             },
         },
@@ -193,6 +194,53 @@ class SyndicationTimelineTests(unittest.TestCase):
         self.assertEqual(len(first), 1)
         self.assertEqual(len(second), 1)
         self.assertEqual(client._syndication_failures["NIKKE_en"], 1)
+
+    def test_fetch_returns_newest_tweets_when_timeline_starts_with_old_entries(self):
+        def entry(tweet_id, created_at, text):
+            return {
+                "type": "tweet",
+                "entry_id": f"tweet-{tweet_id}",
+                "content": {
+                    "tweet": {
+                        "id_str": tweet_id,
+                        "text": text,
+                        "created_at": created_at,
+                    },
+                },
+            }
+
+        entries = [
+            entry(
+                "1904107446312030389",
+                "Mon Mar 24 09:46:06 +0000 2025",
+                "Old pinned tweet",
+            ),
+            entry(
+                "2128415012146553025",
+                "Thu Dec 03 09:04:17 +0000 2026",
+                "Newest tweet",
+            ),
+            entry(
+                "2128000000000000000",
+                "Wed Dec 02 09:04:17 +0000 2026",
+                "Previous tweet",
+            ),
+        ]
+        response = Mock(text=syndication_page(entries), headers={})
+        response.raise_for_status = Mock()
+        client = TwitterClient()
+        client.http.get = Mock(return_value=response)
+
+        tweets = client._fetch_profile_tweets_sync("NIKKE_en", limit=2)
+
+        self.assertEqual(
+            [tweet.id for tweet in tweets],
+            ["2128415012146553025", "2128000000000000000"],
+        )
+        self.assertEqual(
+            [tweet.text for tweet in tweets],
+            ["Newest tweet", "Previous tweet"],
+        )
 
 
 if __name__ == "__main__":

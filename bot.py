@@ -57,9 +57,10 @@ def env_seconds(name, default):
     except ValueError:
         return default
 
-# X's public syndication timeline allows 30 requests per 15-minute
-# window per IP. Keep the default poll rate well below that; it can be
-# tuned with POLL_MIN_SECONDS / POLL_MAX_SECONDS.
+# The primary X guest GraphQL timeline allows 250 requests per 15-minute
+# window, and the syndication fallback allows 30. Keep the default poll
+# rate comfortably below both; it can be tuned with POLL_MIN_SECONDS /
+# POLL_MAX_SECONDS.
 POLL_MIN_SECONDS = env_seconds("POLL_MIN_SECONDS", 60)
 POLL_MAX_SECONDS = max(
     POLL_MIN_SECONDS,

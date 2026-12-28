@@ -18,6 +18,85 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
+# Public web bearer token and persisted GraphQL operations used by X's
+# logged-out web client. These are the operation IDs from X's current
+# web build; if X rotates them the client automatically falls back to
+# FxTwitter and then to the public syndication timeline.
+X_BEARER_TOKEN = (
+    "AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D"
+    "1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
+)
+X_GUEST_ACTIVATE_URL = "https://api.x.com/1.1/guest/activate.json"
+X_USER_BY_SCREEN_NAME_URL = (
+    "https://x.com/i/api/graphql/AMIBMjtxEEATh4z8V9GtRg/"
+    "UserByScreenName"
+)
+X_USER_ORIGINALS_URL = (
+    "https://x.com/i/api/graphql/Rf7jALCjMzGchW8lPvEIEw/"
+    "UserOriginalsTimeline"
+)
+X_USER_FEATURES = {
+    "profile_label_improvements_pcf_label_in_post_enabled": True,
+    "responsive_web_profile_redirect_enabled": True,
+    "rweb_tipjar_consumption_enabled": False,
+    "verified_phone_label_enabled": False,
+    "responsive_web_graphql_timeline_navigation_enabled": True,
+    "hidden_profile_subscriptions_enabled": True,
+    "highlights_tweets_tab_ui_enabled": True,
+    "responsive_web_twitter_article_notes_tab_enabled": True,
+    "subscriptions_feature_can_gift_premium": False,
+    "creator_subscriptions_tweet_preview_api_enabled": True,
+    "subscriptions_verification_info_is_identity_verified_enabled": True,
+    "subscriptions_verification_info_verified_since_enabled": True,
+}
+X_TIMELINE_FEATURES = {
+    "rweb_video_screen_enabled": False,
+    "rweb_cashtags_enabled": True,
+    "profile_label_improvements_pcf_label_in_post_enabled": True,
+    "responsive_web_profile_redirect_enabled": True,
+    "rweb_tipjar_consumption_enabled": False,
+    "verified_phone_label_enabled": False,
+    "creator_subscriptions_tweet_preview_api_enabled": True,
+    "responsive_web_graphql_timeline_navigation_enabled": True,
+    "premium_content_api_read_enabled": False,
+    "communities_web_enable_tweet_community_results_fetch": True,
+    "c9s_tweet_anatomy_moderator_badge_enabled": True,
+    "responsive_web_grok_analyze_button_fetch_trends_enabled": False,
+    "responsive_web_grok_analyze_post_followups_enabled": True,
+    "rweb_cashtags_composer_attachment_enabled": True,
+    "responsive_web_jetfuel_frame": True,
+    "rweb_sports_post_context_enabled": True,
+    "x_elections_post_context_enabled": True,
+    "responsive_web_grok_share_attachment_enabled": True,
+    "responsive_web_grok_annotations_enabled": True,
+    "articles_preview_enabled": True,
+    "responsive_web_edit_tweet_api_enabled": True,
+    "rweb_conversational_replies_downvote_enabled": False,
+    "graphql_is_translatable_rweb_tweet_is_translatable_enabled": True,
+    "view_counts_everywhere_api_enabled": True,
+    "longform_notetweets_consumption_enabled": True,
+    "responsive_web_twitter_article_tweet_consumption_enabled": True,
+    "content_disclosure_indicator_enabled": True,
+    "content_disclosure_ai_generated_indicator_enabled": True,
+    "responsive_web_grok_show_grok_translated_post": True,
+    "responsive_web_grok_analysis_button_from_backend": True,
+    "post_ctas_fetch_enabled": True,
+    "freedom_of_speech_not_reach_fetch_enabled": True,
+    "standardized_nudges_misinfo": True,
+    "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
+    "longform_notetweets_rich_text_read_enabled": True,
+    "longform_notetweets_inline_media_enabled": False,
+    "responsive_web_nested_quote_preview_enabled": True,
+    "responsive_web_grok_image_annotation_enabled": True,
+    "responsive_web_grok_imagine_annotation_enabled": True,
+    "responsive_web_made_on_x_label_enabled": False,
+    "responsive_web_grok_community_note_auto_translation_is_enabled": True,
+    "responsive_web_enhance_cards_enabled": False,
+}
+X_GRAPHQL_TIMEOUT = 20
+FX_TWITTER_TIMEOUT = 20
+FX_TWITTER_RETRY_DELAY = 0.4
+
 
 class TwitterClient:
     def __init__(self):
@@ -33,6 +112,34 @@ class TwitterClient:
         self._syndication_retry_at = {}
         self._syndication_failures = {}
         self._syndication_cache = {}
+
+        # Logged-out X GraphQL client (guest token + public bearer token).
+        self.api_http = requests.Session()
+        self.api_http.headers.update(
+            {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) "
+                    "Chrome/140.0.0.0 Safari/537.36"
+                ),
+                "Authorization": f"Bearer {X_BEARER_TOKEN}",
+                "Accept": "*/*",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "https://x.com/",
+                "Origin": "https://x.com",
+                "x-twitter-active-user": "yes",
+                "x-twitter-client-language": "en",
+            }
+        )
+        self._guest_token = None
+        self._user_id_cache = {}
+        self._graphql_retry_at = {}
+        self._graphql_failures = {}
+
+        # Last successful timeline for each account, used only if every
+        # source is unavailable on a poll.
+        self._tweet_cache = {}
 
         self.http.headers.update(
             {
@@ -126,6 +233,618 @@ class TwitterClient:
         except Exception as e:
             logger.error("Error fetching notifications: %s", e)
             return []
+
+    # ================================================================
+    # Logged-out X GraphQL timeline (primary, no account or sybil quota)
+    # ================================================================
+
+    @staticmethod
+    def _normalize_username(username):
+        return str(username or "").strip().lstrip("@")
+
+    @staticmethod
+    def _parse_created_at(value):
+        if not isinstance(value, str) or not value:
+            return None
+        try:
+            return datetime.strptime(
+                value,
+                "%a %b %d %H:%M:%S %z %Y",
+            )
+        except ValueError:
+            return None
+
+    def _ensure_guest_token(self, force_refresh=False):
+        if self._guest_token and not force_refresh:
+            return self._guest_token
+        if time.monotonic() < self._graphql_retry_at.get("guest", 0):
+            return None
+
+        try:
+            response = self.api_http.post(
+                X_GUEST_ACTIVATE_URL,
+                timeout=X_GRAPHQL_TIMEOUT,
+            )
+        except requests.RequestException as e:
+            logger.warning("Could not activate X guest session: %s", e)
+            return None
+
+        if response.status_code == 429:
+            delay = self._syndication_retry_delay(response, 1)
+            self._graphql_retry_at["guest"] = time.monotonic() + delay
+            logger.warning(
+                "X guest activation is rate limited; waiting %s seconds",
+                delay,
+            )
+            return None
+
+        if response.status_code != 200:
+            logger.warning(
+                "X guest activation returned HTTP %s",
+                response.status_code,
+            )
+            return None
+
+        try:
+            data = response.json()
+            token = data.get("guest_token")
+        except (AttributeError, TypeError, ValueError) as e:
+            logger.warning("X guest activation returned invalid JSON: %s", e)
+            return None
+
+        if not isinstance(token, str) or not token:
+            logger.warning("X guest activation response did not include a token")
+            return None
+
+        self._guest_token = token
+        self.api_http.headers.update({"x-guest-token": token})
+        return token
+
+    def _graphql_get(self, url, params):
+        for attempt in range(2):
+            token = self._ensure_guest_token(force_refresh=attempt > 0)
+            if not token:
+                return None
+
+            try:
+                response = self.api_http.get(
+                    url,
+                    params=params,
+                    timeout=X_GRAPHQL_TIMEOUT,
+                )
+            except requests.RequestException as e:
+                logger.warning("X GraphQL request failed: %s", e)
+                return None
+
+            if response.status_code in (401, 403) and attempt == 0:
+                logger.info("X guest token was rejected; refreshing")
+                self._guest_token = None
+                self.api_http.headers.pop("x-guest-token", None)
+                continue
+
+            return response
+
+        return None
+
+    def _apply_graphql_rate_limit(self, key, response):
+        _, remaining, _ = self._parse_rate_limit_headers(response)
+        if remaining is not None and remaining <= 0:
+            delay = self._rate_limit_reset_delay(response) or 900
+            self._graphql_retry_at[key] = time.monotonic() + delay
+            logger.info(
+                "X GraphQL rate limit reached for %s; waiting %s seconds "
+                "for reset",
+                key,
+                delay,
+            )
+            return True
+        return False
+
+    def _set_graphql_429_cooldown(self, key, response):
+        failures = self._graphql_failures.get(key, 0) + 1
+        self._graphql_failures[key] = failures
+        delay = self._syndication_retry_delay(response, failures)
+        self._graphql_retry_at[key] = time.monotonic() + delay
+        logger.warning(
+            "X GraphQL %s is rate limited; retrying in %s seconds",
+            key,
+            delay,
+        )
+        return delay
+
+    def _resolve_user_id_sync(self, username):
+        cache_key = username.lower()
+        cached = self._user_id_cache.get(cache_key)
+        if cached:
+            return cached
+
+        if time.monotonic() < self._graphql_retry_at.get("user", 0):
+            return None
+
+        params = {
+            "variables": json.dumps(
+                {
+                    "screen_name": username,
+                    "withGrokTranslatedBio": True,
+                }
+            ),
+            "features": json.dumps(X_USER_FEATURES),
+            "fieldToggles": json.dumps(
+                {
+                    "withPayments": False,
+                    "withAuxiliaryUserLabels": True,
+                }
+            ),
+        }
+        response = self._graphql_get(X_USER_BY_SCREEN_NAME_URL, params)
+        if response is None:
+            return None
+
+        if response.status_code == 429:
+            self._set_graphql_429_cooldown("user", response)
+            return None
+
+        if response.status_code != 200:
+            logger.warning(
+                "X UserByScreenName for @%s returned HTTP %s",
+                username,
+                response.status_code,
+            )
+            return None
+
+        try:
+            data = response.json()
+        except ValueError as e:
+            logger.warning("X UserByScreenName returned invalid JSON: %s", e)
+            return None
+
+        user = {}
+        if isinstance(data, dict):
+            data_node = data.get("data")
+            if isinstance(data_node, dict):
+                user_node = data_node.get("user")
+                if isinstance(user_node, dict):
+                    result = user_node.get("result")
+                    if isinstance(result, dict):
+                        user = result
+
+        user_id = user.get("rest_id")
+        if not user_id:
+            legacy = user.get("legacy")
+            if isinstance(legacy, dict):
+                user_id = legacy.get("id_str")
+
+        if not user_id:
+            logger.warning("X UserByScreenName for @%s had no user id", username)
+            return None
+
+        self._user_id_cache[cache_key] = str(user_id)
+        self._graphql_failures.pop("user", None)
+        self._apply_graphql_rate_limit("user", response)
+        return str(user_id)
+
+    @classmethod
+    def _iter_timeline_item_contents(cls, node, depth=0):
+        if depth > 6 or not isinstance(node, dict):
+            return
+
+        direct_item = node.get("itemContent")
+        if isinstance(direct_item, dict):
+            yield direct_item
+
+        content = node.get("content")
+        if isinstance(content, dict):
+            item_content = content.get("itemContent")
+            if isinstance(item_content, dict):
+                yield item_content
+
+            items = content.get("items")
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    inner = item.get("item")
+                    if isinstance(inner, dict):
+                        yield from cls._iter_timeline_item_contents(
+                            inner,
+                            depth + 1,
+                        )
+
+        items = node.get("items")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, dict):
+                    yield from cls._iter_timeline_item_contents(
+                        item,
+                        depth + 1,
+                    )
+
+    @classmethod
+    def _parse_graphql_timeline(cls, data, username):
+        if not isinstance(data, dict):
+            return []
+
+        result = {}
+        data_node = data.get("data")
+        if isinstance(data_node, dict):
+            user_node = data_node.get("user")
+            if isinstance(user_node, dict):
+                candidate = user_node.get("result")
+                if isinstance(candidate, dict):
+                    result = candidate
+
+        timeline = result.get("timeline")
+        if not isinstance(timeline, dict):
+            return []
+
+        inner_timeline = timeline.get("timeline")
+        if not isinstance(inner_timeline, dict):
+            inner_timeline = timeline
+
+        instructions = inner_timeline.get("instructions")
+        if not isinstance(instructions, list):
+            return []
+
+        tweets = []
+        seen_ids = set()
+
+        for instruction in instructions:
+            if not isinstance(instruction, dict):
+                continue
+
+            entries = instruction.get("entries")
+            if not isinstance(entries, list):
+                entries = []
+            single_entry = instruction.get("entry")
+            if isinstance(single_entry, dict):
+                entries = list(entries) + [single_entry]
+
+            for entry in entries:
+                for item_content in cls._iter_timeline_item_contents(entry):
+                    tweet_results = item_content.get("tweet_results")
+                    if not isinstance(tweet_results, dict):
+                        continue
+                    tweet = tweet_results.get("result")
+                    if not isinstance(tweet, dict):
+                        continue
+                    if tweet.get("__typename") == "TweetWithVisibilityResults":
+                        tweet = tweet.get("tweet")
+                    if not isinstance(tweet, dict):
+                        continue
+
+                    legacy = tweet.get("legacy")
+                    if not isinstance(legacy, dict):
+                        continue
+
+                    tweet_id = str(
+                        legacy.get("id_str") or tweet.get("rest_id") or ""
+                    )
+                    if (
+                        not re.fullmatch(r"\d{18,20}", tweet_id)
+                        or tweet_id in seen_ids
+                    ):
+                        continue
+                    seen_ids.add(tweet_id)
+
+                    text = legacy.get("full_text")
+                    if not isinstance(text, str) or not text:
+                        text = legacy.get("text")
+                    if not isinstance(text, str):
+                        text = ""
+
+                    note_tweet = tweet.get("note_tweet")
+                    if isinstance(note_tweet, dict):
+                        note_results = note_tweet.get("note_tweet_results")
+                        if isinstance(note_results, dict):
+                            note_result = note_results.get("result")
+                            if isinstance(note_result, dict):
+                                note_text = note_result.get("text")
+                                if (
+                                    isinstance(note_text, str)
+                                    and len(note_text) > len(text)
+                                ):
+                                    text = note_text
+
+                    created_on = cls._parse_created_at(
+                        legacy.get("created_at")
+                    )
+                    reply_id = legacy.get("in_reply_to_status_id_str")
+                    is_reply = bool(
+                        reply_id
+                        or legacy.get("in_reply_to_user_id_str")
+                        or legacy.get("in_reply_to_screen_name")
+                    )
+
+                    tweets.append(
+                        SimpleNamespace(
+                            id=tweet_id,
+                            text=text,
+                            full_text=text,
+                            created_on=created_on,
+                            created_at=created_on,
+                            author=SimpleNamespace(username=username),
+                            is_reply=is_reply,
+                            in_reply_to_status_id=(
+                                str(reply_id) if reply_id else None
+                            ),
+                            url=(
+                                f"https://x.com/{username}/status/{tweet_id}"
+                            ),
+                        )
+                    )
+
+        tweets.sort(
+            key=lambda tweet: (
+                tweet.created_on is not None,
+                (
+                    tweet.created_on.timestamp()
+                    if tweet.created_on is not None
+                    else 0
+                ),
+                int(tweet.id),
+            ),
+            reverse=True,
+        )
+        return tweets
+
+    def _fetch_graphql_tweets_sync(self, username, limit=5):
+        username = self._normalize_username(username)
+        if not username:
+            return []
+        if time.monotonic() < self._graphql_retry_at.get("originals", 0):
+            return []
+
+        user_id = self._resolve_user_id_sync(username)
+        if not user_id:
+            return []
+
+        params = {
+            "variables": json.dumps(
+                {
+                    "userId": user_id,
+                    "count": max(20, limit),
+                    "includePromotedContent": True,
+                    "withQuickPromoteEligibilityTweetFields": True,
+                    "withVoice": True,
+                }
+            ),
+            "features": json.dumps(X_TIMELINE_FEATURES),
+            "fieldToggles": json.dumps({"withArticlePlainText": False}),
+        }
+        response = self._graphql_get(X_USER_ORIGINALS_URL, params)
+        if response is None:
+            return []
+
+        if response.status_code == 429:
+            self._set_graphql_429_cooldown("originals", response)
+            return []
+
+        if response.status_code != 200:
+            logger.warning(
+                "X UserOriginalsTimeline for @%s returned HTTP %s",
+                username,
+                response.status_code,
+            )
+            return []
+
+        try:
+            data = response.json()
+        except ValueError as e:
+            logger.warning(
+                "X UserOriginalsTimeline for @%s returned invalid JSON: %s",
+                username,
+                e,
+            )
+            return []
+
+        tweets = self._parse_graphql_timeline(data, username)
+        self._graphql_failures.pop("originals", None)
+        self._apply_graphql_rate_limit("originals", response)
+
+        if not tweets:
+            logger.warning(
+                "X UserOriginalsTimeline for @%s contained no tweets",
+                username,
+            )
+            return []
+
+        logger.info(
+            "Fetched %s tweets for @%s from X guest GraphQL",
+            len(tweets),
+            username,
+        )
+        return tweets[:limit]
+
+    # ================================================================
+    # FxTwitter public API fallback
+    # ================================================================
+
+    @classmethod
+    def _parse_fxtwitter_statuses(cls, data, username):
+        if not isinstance(data, dict):
+            return []
+
+        results = data.get("results")
+        if not isinstance(results, list):
+            return []
+
+        tweets = []
+        seen_ids = set()
+
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            if item.get("type") not in (None, "status"):
+                continue
+
+            tweet_id = str(item.get("id") or "")
+            if (
+                not re.fullmatch(r"\d{18,20}", tweet_id)
+                or tweet_id in seen_ids
+            ):
+                continue
+            seen_ids.add(tweet_id)
+
+            text = item.get("text")
+            if not isinstance(text, str) or not text:
+                text = item.get("raw_text")
+            if not isinstance(text, str):
+                text = ""
+
+            created_on = None
+            created_timestamp = item.get("created_timestamp")
+            try:
+                timestamp = float(created_timestamp)
+                created_on = datetime.fromtimestamp(timestamp, tz=timezone.utc)
+            except (TypeError, ValueError, OverflowError, OSError):
+                created_on = cls._parse_created_at(item.get("created_at"))
+
+            author = item.get("author")
+            author_name = username
+            if isinstance(author, dict):
+                screen_name = author.get("screen_name")
+                if isinstance(screen_name, str) and screen_name:
+                    author_name = screen_name
+
+            replying_to = item.get("replying_to")
+            is_reply = bool(replying_to)
+            reply_id = None
+            if isinstance(replying_to, dict):
+                reply_id = replying_to.get("status")
+
+            tweets.append(
+                SimpleNamespace(
+                    id=tweet_id,
+                    text=text,
+                    full_text=text,
+                    created_on=created_on,
+                    created_at=created_on,
+                    author=SimpleNamespace(username=author_name),
+                    is_reply=is_reply,
+                    in_reply_to_status_id=(
+                        str(reply_id) if reply_id else None
+                    ),
+                    url=f"https://x.com/{author_name}/status/{tweet_id}",
+                )
+            )
+
+        tweets.sort(
+            key=lambda tweet: (
+                tweet.created_on is not None,
+                (
+                    tweet.created_on.timestamp()
+                    if tweet.created_on is not None
+                    else 0
+                ),
+                int(tweet.id),
+            ),
+            reverse=True,
+        )
+        return tweets
+
+    def _fetch_fxtwitter_timeline_sync(
+        self,
+        username,
+        endpoint,
+        limit,
+        retries=3,
+    ):
+        username = self._normalize_username(username)
+        if not username:
+            return []
+        count = max(5, min(limit * 3, 20))
+        url = (
+            "https://api.fxtwitter.com/2/profile/"
+            f"{username}/{endpoint}?count={count}"
+        )
+
+        for attempt in range(retries):
+            if attempt:
+                time.sleep(FX_TWITTER_RETRY_DELAY * attempt)
+
+            try:
+                response = self.http.get(
+                    url,
+                    timeout=FX_TWITTER_TIMEOUT,
+                )
+            except requests.RequestException as e:
+                logger.warning("FxTwitter %s request failed: %s", endpoint, e)
+                continue
+
+            if response.status_code == 429:
+                logger.warning(
+                    "FxTwitter %s for @%s is rate limited",
+                    endpoint,
+                    username,
+                )
+                return []
+
+            if response.status_code == 200:
+                try:
+                    data = response.json()
+                except ValueError as e:
+                    logger.warning(
+                        "FxTwitter %s for @%s returned invalid JSON: %s",
+                        endpoint,
+                        username,
+                        e,
+                    )
+                    continue
+
+                tweets = self._parse_fxtwitter_statuses(data, username)
+                if tweets:
+                    logger.info(
+                        "Fetched %s tweets for @%s from FxTwitter %s",
+                        len(tweets),
+                        username,
+                        endpoint,
+                    )
+                    return tweets[:limit]
+                if isinstance(data, dict) and data.get("code") == 200:
+                    return []
+
+            if response.status_code in (404, 500, 502, 503, 504):
+                logger.debug(
+                    "FxTwitter %s for @%s returned HTTP %s (attempt %s/%s)",
+                    endpoint,
+                    username,
+                    response.status_code,
+                    attempt + 1,
+                    retries,
+                )
+                continue
+
+            logger.warning(
+                "FxTwitter %s for @%s returned HTTP %s",
+                endpoint,
+                username,
+                response.status_code,
+            )
+            return []
+
+        logger.warning(
+            "FxTwitter %s for @%s unavailable after %s attempts",
+            endpoint,
+            username,
+            retries,
+        )
+        return []
+
+    def _fetch_fxtwitter_tweets_sync(self, username, limit=5):
+        return self._fetch_fxtwitter_timeline_sync(
+            username,
+            "statuses",
+            limit,
+            retries=3,
+        )
+
+    def _fetch_fxtwitter_media_tweets_sync(self, username, limit=5):
+        return self._fetch_fxtwitter_timeline_sync(
+            username,
+            "media",
+            limit,
+            retries=2,
+        )
 
     # ================================================================
     # X syndication timeline parsing
@@ -370,12 +1089,8 @@ class TwitterClient:
 
         return None
 
-    def _fetch_profile_tweets_sync(self, username, limit=5):
-        username = (
-            str(username)
-            .strip()
-            .lstrip("@")
-        )
+    def _fetch_syndication_tweets_sync(self, username, limit=5):
+        username = self._normalize_username(username)
 
         if not username:
             return []
@@ -513,9 +1228,47 @@ class TwitterClient:
 
         return results
 
+    def _fetch_profile_tweets_sync(self, username, limit=5):
+        """
+        Fetch the newest tweets, preferring X's logged-out guest GraphQL
+        original timeline (which is not subject to the syndication
+        endpoint's 30-request quota). Fall back to FxTwitter and then
+        syndication, and finally to the last good result if every source
+        is temporarily unavailable.
+        """
+        username = self._normalize_username(username)
+        if not username:
+            return []
+
+        cached = self._tweet_cache.get(username, [])
+        sources = (
+            ("X guest GraphQL", self._fetch_graphql_tweets_sync),
+            ("FxTwitter statuses", self._fetch_fxtwitter_tweets_sync),
+            ("FxTwitter media", self._fetch_fxtwitter_media_tweets_sync),
+            ("X syndication", self._fetch_syndication_tweets_sync),
+        )
+
+        for source_name, fetcher in sources:
+            try:
+                tweets = fetcher(username, limit)
+            except Exception as e:
+                logger.warning(
+                    "%s failed for @%s: %s",
+                    source_name,
+                    username,
+                    e,
+                )
+                continue
+
+            if tweets:
+                self._tweet_cache[username] = tweets
+                return tweets[:limit]
+
+        return cached[:limit]
+
     async def get_user_tweets(self, username, limit=5):
         """
-        Fetch the newest tweets from X's public syndication timeline.
+        Fetch the newest tweets from X's public timeline sources.
         """
 
         try:

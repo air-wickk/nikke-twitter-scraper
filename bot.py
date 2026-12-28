@@ -131,8 +131,10 @@ async def on_ready():
         await bot.load_extension("nikke")
         bot.cogs_loaded = True
 
-    check_tweets.start()
-    change_status.start()
+    if not check_tweets.is_running():
+        check_tweets.start()
+    if not change_status.is_running():
+        change_status.start()
     #human_like_activity.start() 
 
 async def random_sleep(
@@ -140,6 +142,15 @@ async def random_sleep(
     max_seconds=POLL_MAX_SECONDS,
 ):
     await asyncio.sleep(random.randint(min_seconds, max_seconds))
+
+async def resolve_channel(channel_id):
+    channel = bot.get_channel(channel_id)
+    if channel is not None:
+        return channel
+    try:
+        return await bot.fetch_channel(channel_id)
+    except Exception:
+        return None
 
 def is_reply(tweet):
     """
@@ -152,13 +163,20 @@ def is_reply(tweet):
 @tasks.loop(seconds=1)
 async def check_tweets():
     global last_tweet_url, sent_tweet_ids, tweet_message_map
-    channel = bot.get_channel(DISCORD_CHANNEL_ID)
+    channel = await resolve_channel(DISCORD_CHANNEL_ID)
+    if channel is None:
+        logging.error(
+            "Could not resolve Discord channel %s",
+            DISCORD_CHANNEL_ID,
+        )
+        await random_sleep()
+        return
     await random_sleep()
     try:
-        tweets = await twitter.get_user_tweets(TRACKED_USER_ID, limit=3)
-        # logging.info(f"Fetched {len(tweets)} tweets: {[getattr(t, 'id', None) for t in tweets]}")
+        tweets = await twitter.get_user_tweets(TRACKED_USER_ID, limit=5)
+        logging.info("Fetched %s recent tweets for @%s", len(tweets or []), TRACKED_USER_ID)
         if not tweets:
-            # logging.info("No recent tweets found.")
+            logging.warning("No recent tweets found for @%s", TRACKED_USER_ID)
             return
 
         # Gather sent tweet IDs from recent bot messages in Discord
@@ -202,10 +220,15 @@ async def check_tweets():
         # Send new tweets in order from oldest to newest
         for tweet in reversed(tweets_to_send):
             tweet_url = f"https://fixupx.com/{tweet.author.username}/status/{tweet.id}"
-            msg = await channel.send(tweet_url)
-            # logging.info(f"Sent tweet {tweet.id} to channel {channel.id} as message {msg.id}")
+            await channel.send(tweet_url)
+            logging.info(
+                "Posted tweet %s from @%s to #%s",
+                tweet.id,
+                tweet.author.username,
+                getattr(channel, "name", channel.id),
+            )
     except Exception as e:
-        logging.error(f"Error fetching tweets: {e}")
+        logging.exception("Error fetching tweets: %s", e)
 
 # flask server for render web service compatibility
 app = Flask(__name__)
